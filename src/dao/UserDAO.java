@@ -81,4 +81,30 @@ public class UserDAO {
         }
         return users;
     }
+
+    public void updateUser(User user) throws SQLException {
+
+        String sql = "UPDATE users SET name = ?, email = ? WHERE user_id = ?";
+
+        try( Connection con =  DBConnection.getConnection();
+             PreparedStatement ps = con.prepareStatement(sql)){
+
+            ps.setString(1, user.getName());
+            ps.setString(2, user.getEmail());
+            ps.setString(3, user.getId());
+
+            ps.executeUpdate();
+        }
+    }
+
+    public void deleteUser(String id) throws SQLException {
+
+        String sql = "DELETE FROM users WHERE user_id = ?";
+
+        try( Connection con =  DBConnection.getConnection();
+             PreparedStatement ps = con.prepareStatement(sql)){
+             ps.setString(1, id);
+             ps.executeUpdate();
+        }
+    }
 }
