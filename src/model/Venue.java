@@ -1,6 +1,8 @@
 package model;
 
 public class Venue {
+
+    private int id;
     private String name;
     private String city;
     private int capacity;
@@ -12,6 +14,21 @@ public class Venue {
         this.name = name;
         this.city = city;
         this.capacity = capacity;
+    }
+
+    public Venue(int id, String name, String city, int capacity) {
+        this.id = id;
+        this.name = name;
+        this.city = city;
+        this.capacity = capacity;
+    }
+
+    public int getId() {
+        return id;
+    }
+
+    public void setId(int id) {
+        this.id = id;
     }
 
     public String getName() {
@@ -41,7 +58,8 @@ public class Venue {
     @Override
     public String toString() {
         return "Venue{" +
-                "name='" + name + '\'' +
+                "id=" + id +
+                ", name='" + name + '\'' +
                 ", city='" + city + '\'' +
                 ", capacity=" + capacity +
                 '}';
