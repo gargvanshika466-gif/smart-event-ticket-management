@@ -1,5 +1,6 @@
 package service;
 
+import database.DBConnection;
 import enums.BookingStatus;
 import enums.EventStatus;
 import exception.DuplicateBookingException;
@@ -11,18 +12,19 @@ import model.Event;
 import model.TicketCategory;
 import model.User;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
+import java.util.UUID;
 
 public class BookingService {
 
-    private HashMap<String, Booking> bookings = new HashMap<>();
-    private EventService eventService;
-    private UserService userService;
-    private WaitingListService waitingListService;
-
-    private int bookingCounter = 1;
+    private final EventService eventService;
+    private final UserService userService;
+    private final WaitingListService waitingListService;
     private boolean waitlistEnabled = true;
 
     public BookingService(EventService eventService, UserService userService,
@@ -36,19 +38,18 @@ public class BookingService {
         this.waitlistEnabled = enabled;
     }
 
-    // ======================= BOOK =======================
+    // ======================= BOOK (JDBC + TRANSACTION + SYNC) =======================
     public synchronized Booking bookTicket(String userId, String eventId, String categoryId)
             throws InvalidInputException, EventNotFoundException,
             DuplicateBookingException, SeatNotAvailableException {
 
-        // 1. validate input
         if (isEmpty(userId) || isEmpty(eventId) || isEmpty(categoryId)) {
             throw new InvalidInputException("User, event and category ids cannot be empty");
         }
 
-        // 2. user, event and category must exist
-        User user = userService.getUserById(userId);            // throws InvalidInputException
-        Event event = eventService.getEventById(eventId);       // throws EventNotFoundException
+        // Verify user, event, and category exist
+        User user = userService.getUserById(userId);
+        Event event = eventService.getEventById(eventId);
         if (event.getStatus() == EventStatus.CANCELLED || event.getStatus() == EventStatus.COMPLETED) {
             throw new InvalidInputException("Event is not active: " + eventId);
         }
@@ -57,103 +58,248 @@ public class BookingService {
             throw new InvalidInputException("Category not found: " + categoryId);
         }
 
-        // 3. duplicate check (cancelled bookings do not count)
-        for (Booking b : bookings.values()) {
-            if (b.getUser().getId().equals(userId)
-                    && b.getEvent().getId().equals(eventId)
-                    && b.getStatus() != BookingStatus.CANCELLED) {
-                throw new DuplicateBookingException(
-                        "User " + userId + " already has a booking for event " + eventId);
-            }
-        }
-
-        // 4. create the booking
-        String bookingId = "B" + bookingCounter++;
+        String bookingId = generateBookingId();
         Booking booking = new Booking(bookingId, user, event, category, null, null);
 
-        // 5. seat available -> confirm, otherwise waitlist
-        if (category.getAvailableSeats() > 0) {
-            category.setAvailableSeats(category.getAvailableSeats() - 1);
-            booking.setStatus(BookingStatus.CONFIRMED);
-            booking.setTicketCode(makeTicketCode(booking));
-        } else if (waitlistEnabled) {
-            waitingListService.addToWaitlist(waitKey(event, category), booking);
-        } else {
-            throw new SeatNotAvailableException(
-                    "No seats left in category " + category.getName());
-        }
+        try (Connection con = DBConnection.getConnection()) {
+            con.setAutoCommit(false); // Start DB transaction
 
-        bookings.put(bookingId, booking);
-        return booking;
+            try {
+                // 1. Persistent duplicate booking check in DB
+                if (hasActiveBookingInDB(con, userId, eventId)) {
+                    throw new DuplicateBookingException(
+                            "User " + userId + " already has an active/waitlisted booking for event " + eventId);
+                }
+
+                // 2. Lock row and read latest available_seats from DB
+                int availableSeats = getAvailableSeatsForUpdate(con, eventId, categoryId);
+
+                if (availableSeats > 0) {
+                    // Decrement seat in DB
+                    updateSeatsInDB(con, eventId, categoryId, availableSeats - 1);
+                    category.setAvailableSeats(availableSeats - 1);
+
+                    booking.setStatus(BookingStatus.CONFIRMED);
+                    booking.setTicketCode(makeTicketCode(booking));
+                } else if (waitlistEnabled) {
+                    waitingListService.addToWaitlist(eventId + ":" + categoryId, booking);
+                    booking.setStatus(BookingStatus.WAITLISTED);
+                    booking.setTicketCode(null);
+                } else {
+                    throw new SeatNotAvailableException("No seats left in category " + category.getName());
+                }
+
+                // 3. Insert booking record into DB
+                insertBookingInDB(con, booking);
+
+                con.commit(); // Commit transaction
+                return booking;
+
+            } catch (Exception e) {
+                con.rollback(); // Undo partial changes on any failure
+                throw e;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Database error during ticket booking: " + e.getMessage(), e);
+        }
     }
 
-    // ======================= CANCEL =======================
+    // ======================= CANCEL (JDBC + AUTO-PROMOTE WAITLIST) =======================
     public synchronized void cancelBooking(String bookingId) throws InvalidInputException {
-
         if (isEmpty(bookingId)) {
             throw new InvalidInputException("Booking id cannot be empty");
         }
-        Booking booking = bookings.get(bookingId);
-        if (booking == null) {
-            throw new InvalidInputException("Booking not found: " + bookingId);
-        }
-        if (booking.getStatus() == BookingStatus.CANCELLED) {
-            throw new InvalidInputException("Booking already cancelled: " + bookingId);
-        }
 
-        String key = waitKey(booking.getEvent(), booking.getCategory());
+        try (Connection con = DBConnection.getConnection()) {
+            con.setAutoCommit(false);
 
-        // person was only waiting -> just leave the queue
-        if (booking.getStatus() == BookingStatus.WAITLISTED) {
-            waitingListService.removeFromWaitlist(key, booking);
-            booking.setStatus(BookingStatus.CANCELLED);
-            return;
-        }
+            try {
+                // 1. Fetch existing booking with row lock
+                String selectSql = "SELECT user_id, event_id, category_id, status FROM bookings WHERE booking_id = ? FOR UPDATE";
+                String eventId;
+                String categoryId;
+                BookingStatus currentStatus;
 
-        // confirmed booking -> cancel it and free the seat
-        booking.setStatus(BookingStatus.CANCELLED);
-        booking.setTicketCode(null);
+                try (PreparedStatement ps = con.prepareStatement(selectSql)) {
+                    ps.setString(1, bookingId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new InvalidInputException("Booking not found: " + bookingId);
+                        }
+                        eventId = rs.getString("event_id");
+                        categoryId = rs.getString("category_id");
+                        currentStatus = BookingStatus.valueOf(rs.getString("status"));
+                    }
+                }
 
-        Booking next = waitingListService.promoteNextUser(key);
-        if (next != null) {
-            // the freed seat goes straight to the first waiting person
-            next.setStatus(BookingStatus.CONFIRMED);
-            next.setTicketCode(makeTicketCode(next));
-        } else {
-            TicketCategory category = booking.getCategory();
-            category.setAvailableSeats(category.getAvailableSeats() + 1);
-        }
-    }
+                if (currentStatus == BookingStatus.CANCELLED) {
+                    throw new InvalidInputException("Booking already cancelled: " + bookingId);
+                }
 
-    // ======================= VIEW (for the menu) =======================
-    public synchronized Booking getBooking(String bookingId) {
-        return bookings.get(bookingId);
-    }
+                // 2. Mark booking as CANCELLED and clear ticket_code
+                String cancelSql = "UPDATE bookings SET status = 'CANCELLED', ticket_code = NULL WHERE booking_id = ?";
+                try (PreparedStatement ps = con.prepareStatement(cancelSql)) {
+                    ps.setString(1, bookingId);
+                    ps.executeUpdate();
+                }
 
-    public synchronized List<Booking> getBookingsByUser(String userId) {
-        List<Booking> result = new ArrayList<>();
-        for (Booking b : bookings.values()) {
-            if (b.getUser().getId().equals(userId)) {
-                result.add(b);
+                // 3. If it was CONFIRMED, either promote next waitlisted user OR free the seat
+                if (currentStatus == BookingStatus.CONFIRMED) {
+                    String nextWaitlistedId = waitingListService.getNextWaitlistedBookingId(con, eventId, categoryId);
+
+                    if (nextWaitlistedId != null) {
+                        String newTicketCode = "TKT-" + eventId + "-" + nextWaitlistedId;
+                        String promoteSql = "UPDATE bookings SET status = 'CONFIRMED', ticket_code = ? WHERE booking_id = ?";
+                        try (PreparedStatement ps = con.prepareStatement(promoteSql)) {
+                            ps.setString(1, newTicketCode);
+                            ps.setString(2, nextWaitlistedId);
+                            ps.executeUpdate();
+                        }
+                    } else {
+                        int currentSeats = getAvailableSeatsForUpdate(con, eventId, categoryId);
+                        updateSeatsInDB(con, eventId, categoryId, currentSeats + 1);
+                    }
+                }
+
+                con.commit();
+            } catch (Exception e) {
+                con.rollback();
+                throw e;
             }
+        } catch (SQLException e) {
+            throw new RuntimeException("Database error during booking cancellation: " + e.getMessage(), e);
+        }
+    }
+
+    // ======================= VIEW (JDBC) =======================
+    public Booking getBooking(String bookingId) {
+        String sql = "SELECT * FROM bookings WHERE booking_id = ?";
+
+        try (Connection con = DBConnection.getConnection();
+             PreparedStatement ps = con.prepareStatement(sql)) {
+
+            ps.setString(1, bookingId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return mapRowToBooking(rs);
+                }
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Error fetching booking " + bookingId + ": " + e.getMessage(), e);
+        }
+        return null;
+    }
+
+    public List<Booking> getBookingsByUser(String userId) {
+        List<Booking> result = new ArrayList<>();
+        String sql = "SELECT * FROM bookings WHERE user_id = ? ORDER BY created_at DESC";
+
+        try (Connection con = DBConnection.getConnection();
+             PreparedStatement ps = con.prepareStatement(sql)) {
+
+            ps.setString(1, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(mapRowToBooking(rs));
+                }
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Error fetching bookings for user " + userId + ": " + e.getMessage(), e);
         }
         return result;
     }
 
-    // ======================= DEMO ONLY (Day 4) =======================
-    // Deliberately NOT synchronized, to show the race condition.
+    // ======================= DEMO ONLY (UNSAFE DB SEAT BOOKING) =======================
+    // Deliberately NOT synchronized and no transaction lock, to demonstrate DB race condition
     public boolean tryBookSeatUnsafe(String eventId, String categoryId) throws Exception {
-        Event event = eventService.getEventById(eventId);
-        TicketCategory category = findCategory(event, categoryId);
-        if (category.getAvailableSeats() > 0) {                                // check
-            Thread.sleep(5);                                                   // widen the race window
-            category.setAvailableSeats(category.getAvailableSeats() - 1);      // act
-            return true;
+        try (Connection con = DBConnection.getConnection()) {
+            String selectSql = "SELECT available_seats FROM ticket_categories WHERE event_id = ? AND category_id = ?";
+            int seats = 0;
+            try (PreparedStatement ps = con.prepareStatement(selectSql)) {
+                ps.setString(1, eventId);
+                ps.setString(2, categoryId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        seats = rs.getInt("available_seats");
+                    }
+                }
+            }
+
+            if (seats > 0) {
+                Thread.sleep(15); // Widen race window across concurrent threads
+                updateSeatsInDB(con, eventId, categoryId, seats - 1);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
-    // ======================= HELPERS =======================
+    // ======================= PRIVATE JDBC HELPERS =======================
+    private boolean hasActiveBookingInDB(Connection con, String userId, String eventId) throws SQLException {
+        String sql = "SELECT 1 FROM bookings WHERE user_id = ? AND event_id = ? AND status != 'CANCELLED' LIMIT 1";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, userId);
+            ps.setString(2, eventId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private int getAvailableSeatsForUpdate(Connection con, String eventId, String categoryId)
+            throws SQLException, InvalidInputException {
+        String sql = "SELECT available_seats FROM ticket_categories WHERE event_id = ? AND category_id = ? FOR UPDATE";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, eventId);
+            ps.setString(2, categoryId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getInt("available_seats");
+                }
+            }
+        }
+        throw new InvalidInputException("Category not found in DB: " + categoryId);
+    }
+
+    private void updateSeatsInDB(Connection con, String eventId, String categoryId, int newSeats) throws SQLException {
+        String sql = "UPDATE ticket_categories SET available_seats = ? WHERE event_id = ? AND category_id = ?";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setInt(1, newSeats);
+            ps.setString(2, eventId);
+            ps.setString(3, categoryId);
+            ps.executeUpdate();
+        }
+    }
+
+    private void insertBookingInDB(Connection con, Booking booking) throws SQLException {
+        String sql = "INSERT INTO bookings (booking_id, user_id, event_id, category_id, status, ticket_code) " +
+                "VALUES (?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, booking.getBookingId());
+            ps.setString(2, booking.getUser().getId());
+            ps.setString(3, booking.getEvent().getId());
+            ps.setString(4, booking.getCategory().getId());
+            ps.setString(5, booking.getStatus().name());
+            ps.setString(6, booking.getTicketCode());
+            ps.executeUpdate();
+        }
+    }
+
+    private Booking mapRowToBooking(ResultSet rs) throws Exception {
+        String bookingId = rs.getString("booking_id");
+        String userId = rs.getString("user_id");
+        String eventId = rs.getString("event_id");
+        String categoryId = rs.getString("category_id");
+        BookingStatus status = BookingStatus.valueOf(rs.getString("status"));
+        String ticketCode = rs.getString("ticket_code");
+
+        User user = userService.getUserById(userId);
+        Event event = eventService.getEventById(eventId);
+        TicketCategory category = findCategory(event, categoryId);
+
+        return new Booking(bookingId, user, event, category, status, ticketCode);
+    }
+
     private TicketCategory findCategory(Event event, String categoryId) {
         for (TicketCategory c : event.getTicketCategories()) {
             if (c.getId().equals(categoryId)) {
@@ -163,9 +309,8 @@ public class BookingService {
         return null;
     }
 
-    // one waiting queue per event + category
-    private String waitKey(Event event, TicketCategory category) {
-        return event.getId() + ":" + category.getId();
+    private String generateBookingId() {
+        return "B-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
     }
 
     private String makeTicketCode(Booking booking) {

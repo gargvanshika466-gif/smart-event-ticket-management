@@ -1,46 +1,58 @@
 package service;
 
+import database.DBConnection;
 import enums.BookingStatus;
 import model.Booking;
 
-import java.util.HashMap;
-import java.util.LinkedList;
-import java.util.Map;
-import java.util.Queue;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 
 public class WaitingListService {
 
-    // key = event id, value = people waiting for that event (first in, first out)
-    private Map<String, Queue<Booking>> waitingLists = new HashMap<>();
-
-    // Put a booking at the END of the queue for this event
-    public synchronized void addToWaitlist(String eventId, Booking booking) {
-        if (!waitingLists.containsKey(eventId)) {
-            waitingLists.put(eventId, new LinkedList<>());
-        }
+    // Marks booking as WAITLISTED in memory (actual DB insert happens in BookingService transaction)
+    public synchronized void addToWaitlist(String eventCategoryKey, Booking booking) {
         booking.setStatus(BookingStatus.WAITLISTED);
-        waitingLists.get(eventId).add(booking);
     }
 
-    // Take the FIRST person out of the queue. Returns null if nobody is waiting.
-    public synchronized Booking promoteNextUser(String eventId) {
-        Queue<Booking> queue = waitingLists.get(eventId);
-        if (queue == null || queue.isEmpty()) {
-            return null;
+    // Fetch the FIRST waiting booking_id from DB in strict FIFO order (created_at, booking_id)
+    public String getNextWaitlistedBookingId(Connection con, String eventId, String categoryId) throws SQLException {
+        String sql = "SELECT booking_id FROM bookings " +
+                "WHERE event_id = ? AND category_id = ? AND status = 'WAITLISTED' " +
+                "ORDER BY created_at ASC, booking_id ASC LIMIT 1 FOR UPDATE";
+
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, eventId);
+            ps.setString(2, categoryId);
+
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getString("booking_id");
+                }
+            }
         }
-        return queue.poll();
+        return null;
     }
 
-    // Used when a waiting person cancels before getting a seat
-    public synchronized void removeFromWaitlist(String eventId, Booking booking) {
-        Queue<Booking> queue = waitingLists.get(eventId);
-        if (queue != null) {
-            queue.remove(booking);
+    // Count how many users are currently in the waiting list in DB
+    public int getWaitingCount(String eventId, String categoryId) {
+        String sql = "SELECT COUNT(*) FROM bookings WHERE event_id = ? AND category_id = ? AND status = 'WAITLISTED'";
+
+        try (Connection con = DBConnection.getConnection();
+             PreparedStatement ps = con.prepareStatement(sql)) {
+
+            ps.setString(1, eventId);
+            ps.setString(2, categoryId);
+
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getInt(1);
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Database error while counting waiting list: " + e.getMessage(), e);
         }
-    }
-
-    public synchronized int getWaitingCount(String eventId) {
-        Queue<Booking> queue = waitingLists.get(eventId);
-        return (queue == null) ? 0 : queue.size();
+        return 0;
     }
 }
